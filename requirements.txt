@@ -1,0 +1,3 @@
+requests>=2.31     # sender: the usage endpoint
+pillow>=10         # screen preview (claude_preview.py)
+platformio>=6.1    # firmware build (pio)

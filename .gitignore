@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+
+# PlatformIO build output and downloaded libraries (rebuilt by `pio run`)
+firmware/.pio/
+
+# Full flash backups: they hold the device's Wi-Fi settings, so they stay out of git
+backups/
+
+# Local only, not part of the published project: stock GeekMagic firmware images and settings
+# snapshots, the older Mac-stats tools and the firmware version that went with them
+stock-firmware/
+macstats.py
+macstats_live.py
+firmware/archive/
+
+.DS_Store
+*.tmp
