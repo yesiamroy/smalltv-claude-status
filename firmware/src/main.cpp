@@ -35,7 +35,7 @@
 #include <time.h>
 #include <sigma_delta.h>
 
-#define FW_VERSION "live-2.2"
+#define FW_VERSION "live-2.3"
 #define HOSTNAME "smalltv"
 #define BL_PIN 5          // backlight, active low
 #define UDP_PORT 4210
@@ -118,6 +118,8 @@ bool hour12 = true;                  // 12-hour clock with AM/PM
 bool lockOff = true;                 // screen off while the Mac is locked
 bool nightRed = true;                // red-only colours during night mode
 bool macLocked = false;              // from the sender's last packet
+bool loginAlert = false;             // same: the Claude login needs renewing by hand
+bool alertShown = false;             // the full-screen login alert is on the panel
 bool screenIsOff = false;            // panel blanked (black) and backlight off
 uint32_t minHeap = 0xFFFFFFFF;       // lowest free heap seen since boot
 int blLevel = -1;                    // level currently applied to the pin
@@ -473,6 +475,7 @@ uint16_t stateColor(int s) {
 }
 
 void drawClock() {
+  if (alertShown) return;              // the login alert covers the whole screen
   if (!haveData) {
     text("--:--", clockX, 6, TL_DATUM, C_MUTED, 0, 7);
     return;
@@ -522,7 +525,7 @@ void drawBand(bool live) {
 // Working: a short line glides back and forth along the bottom of the band. Only its edges are
 // redrawn, so it moves without flicker.
 void animateStripe(uint32_t now) {
-  if (shownState != S_WORKING || now - lastStripeMs < 40) return;
+  if (alertShown || shownState != S_WORKING || now - lastStripeMs < 40) return;
   lastStripeMs = now;
   const int span = BW - 16 - STRIPE_W, y = BY + BH - 5;
   float ph = (now % 2400) / 2400.0f;
@@ -633,8 +636,34 @@ void drawUsage(int i, bool live) {
   text(rs, X, 216, TL_DATUM, rc, CW);
 }
 
+// Full screen: the Claude login can't be renewed and needs you. The backlight breathes too,
+// because the sender sends the "needs you" state along with it.
+void drawLoginAlert() {
+  tft.fillScreen(C_WAIT);
+  tft.fillCircle(120 + ox, 48 + oy, 32, C_INK);
+  tft.fillRoundRect(116 + ox, 28 + oy, 9, 26, 4, C_WAIT);
+  tft.fillCircle(120 + ox, 65 + oy, 5, C_WAIT);
+  text("Claude login", 120, 92, TC_DATUM, C_INK, 0, 4, C_WAIT);
+  text("has expired", 120, 120, TC_DATUM, C_INK, 0, 4, C_WAIT);
+  text("On your Mac, run:", 120, 156, TC_DATUM, C_INK, 0, 2, C_WAIT);
+  tft.fillRoundRect(10 + ox, 180 + oy, 220, 40, 8, C_INK);
+  text("claude auth login", 120, 188, TC_DATUM, C_WAIT, 0, 4, C_INK);
+}
+
 void drawBody() {
   bool live = fresh();
+  bool alert = live && loginAlert;
+  if (alert != alertShown) {
+    alertShown = alert;
+    if (alert) {
+      drawLoginAlert();
+    } else {                             // fixed: bring the dashboard back
+      tft.fillScreen(C_BG);
+      invalidate();
+      drawClock();
+    }
+  }
+  if (alert) return;
   drawBand(live);
   drawDetail(live);
   drawUsage(0, live);
@@ -644,6 +673,7 @@ void drawBody() {
 void redrawAll() {
   tft.fillScreen(C_BG);
   invalidate();
+  alertShown = false;                    // drawBody() draws it again if it is still needed
   if (!haveData) drawWaitingBody();
   else drawBody();
   drawClock();
@@ -677,7 +707,7 @@ void drawWaitingBody() {
 
 // CC2 <epoch> <locked> <state> <sessions> <secs> <done seq> <5h tenths> <5h reset> <week tenths>
 //     <week reset> <usage age> <5h run-out> <project, may hold spaces>|<detail>  (claude_live.py)
-// CC1 is the same without <5h run-out>; both are accepted.
+// CC1 is the same without <5h run-out>; both are accepted. <locked> is 2 for the login alert.
 void parsePacket(char *buf) {
   const char *detail = "";
   char *bar = strchr(buf, '|');
@@ -700,6 +730,7 @@ void parsePacket(char *buf) {
   while (*p == ' ') p++;
   cc.epoch = strtoul(tok[1], nullptr, 10);
   macLocked = atoi(tok[2]) == 1;
+  loginAlert = atoi(tok[2]) == 2;
   cc.state = constrain(atoi(tok[3]), 0, 4);
   cc.sessions = atoi(tok[4]);
   cc.secs = atoi(tok[5]);

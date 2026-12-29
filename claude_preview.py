@@ -41,7 +41,7 @@ def parse(pkt: str) -> dict:
     nf = 13 if t[0] == "CC2" else 12          # CC2 adds the 5-hour run-out time
     project = " ".join(t[nf:]).strip()
     return {
-        "epoch": int(t[1]), "locked": t[2] == "1", "state": int(t[3]), "sessions": int(t[4]),
+        "epoch": int(t[1]), "locked": t[2] == "1", "alert": t[2] == "2", "state": int(t[3]), "sessions": int(t[4]),
         "secs": int(t[5]), "done_seq": int(t[6]),
         "h5": int(t[7]) / 10, "h5r": int(t[8]), "w7": int(t[9]) / 10, "w7r": int(t[10]),
         "age": int(t[11]), "out": int(t[12]) if nf == 13 else 0, "project": project, "detail": tail,
@@ -188,10 +188,27 @@ def usage_col(sc: Screen, x: int, label: str, pct: float, reset: int, window_s: 
         sc.text(txt, x, 216, "TL", rc)
 
 
+def login_alert(sc: Screen):
+    """Full screen: the Claude login can't be renewed and needs you."""
+    p = sc.p
+    sc.rect(0, 0, W, H, p["waiting"])
+    sc.circle(120, 48, 32, p["ink"])
+    sc.rrect(116, 28, 9, 26, 4, p["waiting"])
+    sc.circle(120, 65, 5, p["waiting"])
+    sc.text("Claude login", 120, 92, "TC", p["ink"], 4)
+    sc.text("has expired", 120, 120, "TC", p["ink"], 4)
+    sc.text("On your Mac, run:", 120, 156, "TC", p["ink"])
+    sc.rrect(10, 180, 220, 40, 8, p["ink"])
+    sc.text("claude auth login", 120, 188, "TC", p["waiting"], 4)
+
+
 def render(s: dict, night: bool = False, phase: float = 0.3) -> Image.Image:
     sc = Screen(NIGHT if night else DAY)
     if s["locked"]:
         return sc.img                          # black, backlight off
+    if s["alert"]:
+        login_alert(sc)
+        return sc.img
     clock(sc, s["epoch"])
     status_band(sc, s, phase)
     detail(sc, s)

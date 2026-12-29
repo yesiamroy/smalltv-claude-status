@@ -162,8 +162,16 @@ same settings work as URLs:
   your network can change its settings or flash it.
 - The hooks apply to every Claude Code session on the Mac. `uninstall-hooks` removes only the
   entries it added and leaves every other setting alone.
-- If your Claude login expires while Claude Code isn't running, the usage numbers turn grey
-  until the next time you use Claude Code, which renews it.
+- The saved Claude Code login lasts a few hours, and using only the desktop app or your phone may
+  not renew it. When it has expired, the sender runs `claude -p "/usage"`, which renews it and uses
+  no tokens.
+- If the login can't be renewed (the sign-in itself ends after a while), the SmallTV shows a
+  full-screen alert with the breathing backlight until you run `claude auth login` on the Mac.
+  Firmware older than live-2.3 shows it in the "Needs you" band instead. Being offline doesn't
+  trigger it.
+- Status (Working, Needs you, Done) comes only from Claude Code sessions on this Mac. Chats and
+  your phone count towards the usage numbers, and when usage rises with no session active here, the
+  detail line says "in use elsewhere" (up to about 3 minutes late).
 - Packet format and timings are documented at the top of `claude_live.py`.
 
 ## Credits

@@ -6,7 +6,9 @@ Four times a second it sends one small UDP packet with:
     (~/.claude/smalltv/sessions/): working, needs you, done, idle;
   - the plan's 5-hour and weekly usage, from the endpoint the Claude apps use
     (api.anthropic.com/api/oauth/usage), asked every 3 minutes with the login Claude Code keeps
-    in the Keychain. The token never leaves this Mac; the device only gets the percentages;
+    in the Keychain. The token never leaves this Mac; the device only gets the percentages.
+    An expired login is renewed by running Claude Code's own /usage command (no tokens used). If
+    that keeps failing, the device shows a full-screen login alert;
   - whether the Mac is locked (the device turns its screen off).
 
     .venv/bin/python claude_live.py --host smalltv.local
@@ -16,6 +18,8 @@ Four times a second it sends one small UDP packet with:
 Packet: CC2 <local epoch> <locked> <state> <sessions> <secs> <done seq> <5h tenths %>
         <5h reset, local epoch> <week tenths %> <week reset> <usage age s> <5h run-out, local
         epoch> <project>|<detail>
+locked: 0 no, 1 yes, 2 no and the Claude login needs renewing by hand: firmware live-2.3 shows a
+full-screen alert, older firmware the normal screen with the state and texts sent along (3).
 state: 0 no sessions, 1 idle, 2 working, 3 needs you, 4 done. Unknown usage is -1, unknown
 reset 0. <done seq> goes up by one when a turn of 30 s or more finishes (the device pulses once).
 <5h run-out> is when the 5-hour usage reaches 100 % at the recent pace, sent only when that comes
@@ -27,6 +31,7 @@ import argparse
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
 import threading
@@ -44,6 +49,17 @@ USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_EVERY_S = 180          # normal polling interval, as the menu-bar apps do
 USAGE_AFTER_TURN_S = 20      # ask again this long after a turn finishes...
 USAGE_MIN_GAP_S = 60         # ...but never more often than this
+API_URL = "https://api.anthropic.com/"
+KEYCHAIN_ITEM = "Claude Code-credentials"
+KEYCHAIN_NOT_FOUND = 44      # exit code of `security` when there is no such item
+LOGIN_SEEN = Path.home() / ".claude/smalltv/login-seen"   # a login has worked here before
+LOGIN_CHECK_S = 60           # while the login is bad, look for a new one this often (local only)
+RENEW_TIMEOUT_S = 90
+RENEW_RETRY_S = (300, 900)   # wait after the first failed renewal, and after later ones
+LOGIN_ALERT_AFTER = 2        # failed renewals (with the network up) before asking for help
+ELSEWHERE_SHOW_S = 7 * 60    # "in use elsewhere" stays this long after usage last rose
+ELSEWHERE_GAP_S = 7 * 60     # only compare readings at most this far apart
+ELSEWHERE_LAG_S = 120        # usage from a local turn can show up this much later
 LOCK_CHECK_S = 1.0
 RESOLVE_EVERY_S = 60.0
 SESSIONS_EVERY_S = 0.5
@@ -105,11 +121,38 @@ def dur(secs: float) -> str:
 
 # ------------------------------------------------------------------------------- usage ---
 
+def renew_login() -> None:
+    """Have Claude Code renew its own login. /usage asks the server for the plan's usage, which
+    needs a valid login, and runs no model, so it costs no tokens. Hooks and MCP servers are off:
+    this must not show up as a session. The caller checks the Keychain for the result."""
+    path = ":".join([os.environ.get("PATH", "/usr/bin:/bin"), f"{Path.home()}/.local/bin",
+                     "/opt/homebrew/bin", "/usr/local/bin"])
+    exe = shutil.which("claude", path=path)
+    if not exe:
+        raise FileNotFoundError("the claude command wasn't found")
+    cwd = LOGIN_SEEN.parent
+    cwd.mkdir(parents=True, exist_ok=True)
+    subprocess.run([exe, "-p", "/usage", "--no-session-persistence", "--strict-mcp-config",
+                    "--settings", '{"disableAllHooks": true}'],
+                   cwd=cwd, env={**os.environ, "PATH": path}, stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=RENEW_TIMEOUT_S)
+
+
+def online() -> bool:
+    """Any answer from the API's server will do, an error page included."""
+    try:
+        requests.get(API_URL, timeout=10)
+        return True
+    except requests.RequestException:
+        return False
+
+
 class Usage:
     """Polls the subscription usage endpoint in a background thread."""
 
-    def __init__(self, log_fn=log):
+    def __init__(self, log_fn=log, manage_login: bool = False):
         self.log = log_fn
+        self.manage_login = manage_login     # renew an expired login, and ask for help if that fails
         self.lock = threading.Lock()
         self.h5 = self.w7 = None            # (percent, reset utc epoch)
         self.breakdown: list[tuple[str, int]] = []
@@ -119,6 +162,12 @@ class Usage:
         self.last_error = None
         self.wake = threading.Event()
         self.hist5: list[tuple[float, float, int]] = []   # (read at, percent, reset) this window
+        self.local_at = 0.0                  # last Claude Code activity on this Mac (set by packet())
+        self.elsewhere_at = 0.0              # last time usage rose without any
+        self.rejected = None                 # a token the server refused although it hadn't expired
+        self.renew_fails = 0
+        self.renew_at = 0.0                  # no renewal before this
+        self.login_alert = False
 
     def nudge(self) -> None:
         """A turn just finished: refresh soon so the device shows what it used."""
@@ -127,12 +176,64 @@ class Usage:
         self.wake.set()
 
     @staticmethod
-    def _token() -> str | None:
-        out = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+    def _login() -> dict:
+        """Claude Code's saved login; empty if there is none."""
+        out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_ITEM, "-w"],
                              capture_output=True, text=True, timeout=10)
+        if out.returncode == KEYCHAIN_NOT_FOUND:
+            return {}
         if out.returncode != 0:
+            raise RuntimeError(f"can't read the Keychain (security exit code {out.returncode})")
+        return json.loads(out.stdout).get("claudeAiOauth") or {}
+
+    def _usable_token(self) -> str | None:
+        """The saved token, unless it has expired or was refused. Sending a dead one is pointless
+        and gets this Mac rate limited for up to an hour."""
+        d = self._login()
+        token = d.get("accessToken")
+        expires = d.get("expiresAt")          # milliseconds
+        if not token or token == self.rejected or (expires and expires / 1000 < time.time() + 30):
             return None
-        return json.loads(out.stdout).get("claudeAiOauth", {}).get("accessToken")
+        return token
+
+    def _renew(self) -> str | None:
+        """Try to get a working token, at most every RENEW_RETRY_S; raise the alert if it keeps
+        failing. Being offline doesn't count as a failure."""
+        if not self.manage_login or time.time() < self.renew_at:
+            return None
+        why = "Claude Code didn't renew it"
+        if self._login().get("accessToken"):
+            self.log("usage: login expired, asking Claude Code to renew it")
+            try:
+                renew_login()
+            except (OSError, subprocess.SubprocessError) as e:
+                why = str(e) if isinstance(e, FileNotFoundError) else type(e).__name__
+            token = self._usable_token()
+            if token:
+                self.log("usage: login renewed")
+                return token
+            self.rejected = None              # a refusal may have been temporary: allow one more try
+        elif not LOGIN_SEEN.exists():         # never signed in here: usage is simply not available
+            return None
+        else:
+            why = "there is no saved login"
+        if not online():
+            self.renew_at = time.time() + RENEW_RETRY_S[0]
+            return None
+        self.renew_fails += 1
+        self.renew_at = time.time() + RENEW_RETRY_S[min(self.renew_fails, len(RENEW_RETRY_S)) - 1]
+        self.log(f"usage: login renewal failed ({why}), attempt {self.renew_fails}")
+        if self.renew_fails >= LOGIN_ALERT_AFTER and not self.login_alert:
+            self.login_alert = True
+            self.log("usage: login needs you: run `claude auth login`")
+        return None
+
+    def _login_ok(self) -> None:
+        """The server accepted the login: end any alert."""
+        self.login_alert, self.renew_fails, self.renew_at, self.rejected = False, 0, 0.0, None
+        if self.manage_login and not LOGIN_SEEN.exists():
+            LOGIN_SEEN.parent.mkdir(parents=True, exist_ok=True)
+            LOGIN_SEEN.touch()
 
     @staticmethod
     def _window(d: dict | None):
@@ -147,24 +248,27 @@ class Usage:
         """One request; returns seconds until the next one."""
         self.last_try = time.time()
         try:
-            token = self._token()
+            token = self._usable_token() or self._renew()
             if not token:
-                return self._fail("no Claude Code login in the Keychain", 600)
+                return self._fail("no working Claude Code login", LOGIN_CHECK_S)
             r = requests.get(USAGE_URL, timeout=15, headers={
                 "Authorization": f"Bearer {token}",
                 "anthropic-beta": "oauth-2025-04-20",
                 "User-Agent": "smalltv-usage/1.0",
             })
             if r.status_code == 401:
-                return self._fail("login expired; Claude Code renews it the next time it runs", 300)
+                self.rejected = token
+                return self._fail("login refused by the server", LOGIN_CHECK_S)
             if r.status_code == 429:
                 return self._fail("rate limited by the usage endpoint", 600)
             r.raise_for_status()
+            self._login_ok()
             d = r.json()
             rows = (d.get("seven_day_breakdown") or {}).get("rows") or []
+            h5, w7 = self._window(d.get("five_hour")), self._window(d.get("seven_day"))
             with self.lock:
-                self.h5 = self._window(d.get("five_hour"))
-                self.w7 = self._window(d.get("seven_day"))
+                self._note_elsewhere(h5, w7, time.time())
+                self.h5, self.w7 = h5, w7
                 self.breakdown = [(x.get("display_name", "?"), int(x.get("percent") or 0))
                                   for x in rows if x.get("percent")]
                 self.fetched_at = time.time()
@@ -195,6 +299,24 @@ class Usage:
                     break
                 self.wake.wait(min(left, 30))
                 self.wake.clear()
+
+    def _note_elsewhere(self, h5, w7, at: float) -> None:
+        """Usage that rose while no session on this Mac was active came from somewhere else: chats,
+        the phone, another computer (caller holds the lock; self.h5/w7 are the last reading)."""
+        def rose(old, new) -> bool:
+            if not old or not new:
+                return False
+            same_window = abs(old[1] - new[1]) < 60
+            return new[0] > (old[0] if same_window else 0)
+        if not self.fetched_at or at - self.fetched_at > ELSEWHERE_GAP_S:
+            return
+        if self.local_at >= self.fetched_at - ELSEWHERE_LAG_S:
+            return
+        if rose(self.h5, h5) or rose(self.w7, w7):
+            self.elsewhere_at = at
+
+    def elsewhere(self) -> bool:
+        return time.time() - self.elsewhere_at < ELSEWHERE_SHOW_S
 
     def _record(self, h5, at: float) -> None:
         """Keep recent 5-hour readings of the current window (caller holds the lock)."""
@@ -239,6 +361,7 @@ class Sessions:
         self.seen_finish: dict[str, float] = {}
         self.done_seq = 0
         self.primed = False
+        self.active_at = 0.0                 # last time a session here was using Claude
 
     def read(self) -> list[dict]:
         now = time.time()
@@ -260,6 +383,10 @@ class Sessions:
             if state == S_DONE and now - s.get("finished", ts) > DONE_SHOW_S:
                 state = S_IDLE
             s["code"] = state
+            if state == S_WORKING:
+                self.active_at = now
+            else:
+                self.active_at = max(self.active_at, s.get("finished", 0))
             out.append(s)
         return out
 
@@ -279,13 +406,18 @@ class Sessions:
         return any_new
 
 
-def summarize(sessions: list[dict], breakdown) -> tuple[int, int, str, str, int]:
+def summarize(sessions: list[dict], breakdown, login_alert: bool = False,
+              elsewhere: bool = False) -> tuple[int, int, str, str, int]:
     """(state, session count, project, detail, secs) for the screen."""
     now = time.time()
-    if not sessions:
+    top = max(sessions, key=lambda s: (PRIORITY[s["code"]], s.get("ts", 0)), default=None)
+    st = top["code"] if top else S_NONE
+    if login_alert:
+        return S_WAITING, len(sessions), "Claude login", "run: claude auth login", 0
+    if elsewhere and st in (S_NONE, S_IDLE):
+        return st, len(sessions), "", "in use elsewhere", 0
+    if not top:
         return S_NONE, 0, "", week_split(breakdown), 0
-    top = max(sessions, key=lambda s: (PRIORITY[s["code"]], s.get("ts", 0)))
-    st = top["code"]
     project = os.path.basename(top.get("cwd", "").rstrip("/")) or "session"
     secs = 0
     if st == S_WORKING:
@@ -315,9 +447,12 @@ def packet(usage: Usage, sess: Sessions, locked: bool) -> tuple[bytes, dict]:
     sessions = sess.read()
     if sess.turns_finished(sessions):
         usage.nudge()
+    usage.local_at = sess.active_at
     h5, w7, breakdown, fetched = usage.snapshot()
     out = usage.forecast()
-    st, n, project, detail, secs = summarize(sessions, breakdown)
+    # A session that needs you goes before the login alert.
+    alert = usage.login_alert and not any(s["code"] == S_WAITING for s in sessions)
+    st, n, project, detail, secs = summarize(sessions, breakdown, alert, usage.elsewhere())
     off = gmtoff()
 
     def win(w):
@@ -328,7 +463,7 @@ def packet(usage: Usage, sess: Sessions, locked: bool) -> tuple[bytes, dict]:
     h5p, h5r = win(h5)
     w7p, w7r = win(w7)
     age = int(time.time() - fetched) if fetched else -1
-    fields = ["CC2", int(time.time()) + off, 1 if locked else 0, st, n, secs, sess.done_seq,
+    fields = ["CC2", int(time.time()) + off, 1 if locked else 2 if alert else 0, st, n, secs, sess.done_seq,
               h5p, h5r, w7p, w7r, age, out + off if out else 0, ascii_text(project, 40)]
     pkt = " ".join(map(str, fields)) + "|" + ascii_text(detail, 60)
     return pkt.encode(), {"state": st, "project": project, "detail": detail}
@@ -346,7 +481,7 @@ def main() -> int:
     ap.add_argument("--preview", metavar="PNG", help="draw the screen as it would look now, then exit")
     a = ap.parse_args()
 
-    usage = Usage()
+    usage = Usage(manage_login=not (a.print or a.preview))   # only the real sender
     sess = Sessions()
     if a.preview:
         usage.fetch_once()
